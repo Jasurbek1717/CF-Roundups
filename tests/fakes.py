@@ -20,6 +20,7 @@ def make_hit(i, **kw):
 CATALOG = {
     "cat": [make_hit(i) for i in range(1, 251)],                       # 250 товаров
     "dog": [make_hit(i, name_en=f"Dog Design {i}") for i in range(200, 230)],  # 200..229 пересекаются с cat
+    "bird": [make_hit(i, name_en=f"Bird Design {i}") for i in range(500, 540)],  # без пересечений
 }
 
 class FakeResp:
@@ -29,8 +30,9 @@ class FakeResp:
         return self._p
 
 class FakeAlgolia:
-    def __init__(self, status=200, fail_first_hosts=0):
+    def __init__(self, status=200, fail_first_hosts=0, ignore_popularity=False):
         self.calls, self.status, self.fail_first_hosts = [], status, fail_first_hosts
+        self.ignore_popularity = ignore_popularity      # имитация сервера, не применяющего фильтр
     def __call__(self, url, json=None, headers=None, timeout=None):
         self.calls.append({"url": url, "json": json, "headers": headers})
         if self.status != 200:
@@ -61,6 +63,9 @@ class FakeAlgolia:
             if m:
                 lo = _to_unix(m.group(1))
                 items = [h for h in items if h["date"] >= lo]
+            m = re.search(r'popularity>=(\d+)', f)
+            if m and not self.ignore_popularity:
+                items = [h for h in items if h["popularity"] >= int(m.group(1))]
             n = rq.get("hitsPerPage", 20); pg = rq.get("page", 0)
             chunk = items[pg * n:(pg + 1) * n]
             nb_pages = max(1, -(-len(items) // n)) if n else 1

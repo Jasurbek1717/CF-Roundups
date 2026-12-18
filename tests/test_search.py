@@ -70,6 +70,21 @@ def test_dedupe_across_queries(fake):
     assert len(ids) == len(set(ids)) and len(ids) == 230
     assert r.duplicates > 0
 
+def test_multiple_queries_are_interleaved_by_rank(fake):
+    # раньше при небольшой цели в выдачу попадали только товары первого запроса
+    r = cs.search(CFG, sp(queries=("cat", "bird"), target=10))
+    titles = [p["title"] for p in r.products]
+    assert sum(t.startswith("Cat") for t in titles) == 5 and sum(t.startswith("Bird") for t in titles) == 5
+    assert titles[:4] == ["Cat Design 1", "Bird Design 500", "Cat Design 2", "Bird Design 501"]
+
+def test_short_result_note_distinguishes_exhausted_from_page_limit(fake, monkeypatch):
+    r = cs.search(CFG, sp(queries=("dog",), target=50))           # 30 товаров, каталог прочитан целиком
+    assert any("больше нет" in n for n in r.notes)
+    monkeypatch.setattr(cs, "MAX_PAGES", 1)
+    r = cs.search(CFG, sp(min_popularity=900, target=150))         # лимит страниц + фильтр
+    assert len(r.products) < 150 and any("лимите" in n for n in r.notes)
+    assert not any("больше нет" in n for n in r.notes)
+
 def test_same_query_twice_is_collapsed(fake):
     r = cs.search(CFG, sp(queries=("cat", " CAT ")))
     assert len(fake.calls[0]["json"]["requests"]) == 1
@@ -131,5 +146,19 @@ def test_categories_and_diagnose(fake):
     assert cs.list_categories(CFG, "Graphics") == [("Cricut", 90), ("SVG", 55)]
     checks, sample = cs.diagnose(CFG, "Graphics")
     assert checks[0]["статус"] == "ok" and sample["objectID"] == "p1"
+    by = {c["проверка"]: c for c in checks}
+    assert by["Серверный фильтр по popularity"]["статус"] == "ok"
+    assert by["Единица поля date"]["статус"] == "ok" and "секундах" in by["Единица поля date"]["детали"]
     keys = {r["поле"] for r in cs.describe_keys(sample)}
     assert {"name_en", "popularity", "category"} <= keys
+
+def test_diagnose_flags_ignored_popularity_filter_and_ms_dates(monkeypatch):
+    # раньше проверка ставила «ok», даже если сервер фильтр не применял
+    monkeypatch.setattr(cs.requests, "post", FakeAlgolia(ignore_popularity=True))
+    by = {c["проверка"]: c for c in cs.diagnose(CFG, "Graphics")[0]}
+    assert by["Серверный фильтр по popularity"]["статус"] == "warn"
+    import fakes
+    monkeypatch.setitem(fakes.CATALOG, "cat", [fakes.make_hit(1, date=1_700_000_000_000)])
+    monkeypatch.setattr(cs.requests, "post", FakeAlgolia())
+    by = {c["проверка"]: c for c in cs.diagnose(CFG, "Graphics")[0]}
+    assert by["Единица поля date"]["статус"] == "warn"

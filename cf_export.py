@@ -13,9 +13,14 @@ cf_export.py — экспорт подборок в CSV строго по шаб
 """
 from __future__ import annotations
 
+import csv
+import io
 from dataclasses import dataclass, field
 from typing import List, Tuple
 from urllib.parse import urlsplit
+
+# Ячейки, которые Excel и Google Sheets воспринимают как формулу (CSV/formula injection).
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 COLUMNS = ("article_title", "article_category", "article_intro", "item_title",
            "item_description", "item_image_url", "item_affiliate_url", "cta_text")
@@ -70,20 +75,75 @@ def _fmt(value: str, force: bool, delimiter: str) -> str:
     return '"' + value.replace('"', '""') + '"' if need else value
 
 
-def to_csv_bytes(roundups: List[Roundup], delimiter: str = ",", bom: bool = False) -> bytes:
-    """UTF-8, переводы строк LF; как в шаблоне, article_intro и item_description всегда в кавычках."""
+def looks_like_formula(value: str) -> bool:
+    return str(value or "").startswith(FORMULA_PREFIXES)
+
+
+def _excel_safe(value: str) -> str:
+    """Апостроф перед значением, похожим на формулу: Excel покажет текст, а не выполнит его."""
+    return "'" + value if looks_like_formula(value) else value
+
+
+def to_csv_bytes(roundups: List[Roundup], delimiter: str = ",", bom: bool = False,
+                 excel_safe: bool = False) -> bytes:
+    """UTF-8, переводы строк LF; как в шаблоне, article_intro и item_description всегда в кавычках.
+
+    excel_safe=True — для открытия в Excel: значения, похожие на формулы (=, +, -, @),
+    получают апостроф в начале. Для импорта в блог не включать: апостроф попадёт в текст.
+    """
     lines = [delimiter.join(COLUMNS)]
     for row in rows(roundups):
+        if excel_safe:
+            row = [_excel_safe(v) for v in row]
         lines.append(delimiter.join(_fmt(v, i in _ALWAYS_QUOTED, delimiter) for i, v in enumerate(row)))
     data = ("\n".join(lines) + "\n").encode("utf-8")
     return (b"\xef\xbb\xbf" + data) if bom else data
+
+
+def from_csv_bytes(data: bytes) -> List[Roundup]:
+    """Обратный импорт CSV в формате шаблона (в том числе файла, выгруженного этим приложением).
+
+    Подборка — подряд идущие строки с одинаковым article_title. Категория, вступление и
+    CTA первой строки — данные подборки; CTA следующих строк — CTA конкретного товара.
+    Принимаются запятая и точка с запятой, UTF-8 с BOM и без.
+    """
+    text = data.decode("utf-8-sig")
+    first = text.split("\n", 1)[0]
+    delimiter = ";" if first.count(";") > first.count(",") else ","
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
+    header = [h.strip() for h in next(reader, [])]
+    if tuple(header) != COLUMNS:
+        raise ValueError("Заголовок CSV не совпадает с шаблоном: ожидаются столбцы " + ", ".join(COLUMNS) + ".")
+    out: List[Roundup] = []
+    cur = None
+    for n, row in enumerate(reader, 2):
+        if not any(c.strip() for c in row):
+            continue
+        if len(row) != len(COLUMNS):
+            raise ValueError(f"Строка {n}: {len(row)} столбцов вместо {len(COLUMNS)}.")
+        t, cat, intro, it, desc, img, url, cta = (_unexcel(_clean(c)) for c in row)
+        if cur is None or cur.title != t:
+            cur = Roundup(t, cat, intro, cta)
+            out.append(cur)
+            cur.items.append(Item(it, desc, img, url))
+        else:
+            cur.items.append(Item(it, desc, img, url, cta))
+    return out
+
+
+def _unexcel(value: str) -> str:
+    """Снимает апостроф, добавленный режимом excel_safe."""
+    return value[1:] if value.startswith("'") and looks_like_formula(value[1:]) else value
 
 
 def is_http_url(u: str, host_suffix: str = "") -> bool:
     p = urlsplit(str(u or "").strip())
     if p.scheme not in ("http", "https") or not p.netloc or " " in str(u).strip():
         return False
-    return (p.netloc.lower().endswith(host_suffix) if host_suffix else True)
+    if not host_suffix:
+        return True
+    host = (p.hostname or "").lower()
+    return host == host_suffix or host.endswith("." + host_suffix)
 
 
 def validate(roundups: List[Roundup]) -> Tuple[List[str], List[str]]:
@@ -132,4 +192,8 @@ def validate(roundups: List[Roundup]) -> Tuple[List[str], List[str]]:
     shared = sum(1 for v in all_urls.values() if len(v) > 1)
     if shared:
         warns.append(f"{shared} товар(ов) повторяются в разных подборках.")
+    risky = sum(1 for row in rows(roundups) for v in row if looks_like_formula(v))
+    if risky:
+        warns.append(f"{risky} значени(е/я) начинаются с =, +, - или @: Excel может принять их за формулу. "
+                     "Для открытия в Excel включите режим «UTF-8 с BOM» — такие значения будут обезврежены.")
     return errors, warns
