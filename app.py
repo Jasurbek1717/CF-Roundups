@@ -6,13 +6,14 @@ CF Roundups — поиск товаров Creative Fabrica → подборки 
 from __future__ import annotations
 
 import datetime as dt
-import traceback
+import logging
 
 import pandas as pd
 import streamlit as st
 
 import affiliate as af
 import cf_export as ex
+import cf_project as cp
 import cf_search as cs
 
 st.set_page_config(
@@ -21,6 +22,7 @@ st.set_page_config(
     layout="wide"
 )
 
+log = logging.getLogger("cf_roundups")
 DEFAULT_CTA = "View on Creative Fabrica"
 FREE_LABELS = {"any": "Любые", "paid": "Только платные", "free": "Только бесплатные"}
 
@@ -45,14 +47,19 @@ def init_state() -> None:
     ss.setdefault("grid_rows", None)     # базовая таблица результатов поиска
     ss.setdefault("roundups", [])
     ss.setdefault("rid_counter", 0)
+    ss.setdefault("upload_ver", 0)       # смена ключа очищает поле загрузки файла
+    ss.setdefault("flash", None)         # сообщение, которое нужно показать после перезапуска
+    ss.setdefault("select_after_load", None)
 
 
-def new_roundup(category: str = "") -> None:
+def new_roundup(category: str = "", data: dict | None = None, select: bool = True) -> None:
+    """Новая подборка: пустая или из загруженного файла (data — поля без rid/ver)."""
     ss = st.session_state
     ss.rid_counter += 1
-    ss.roundups.append({"rid": ss.rid_counter, "title": "", "category": category,
-                        "intro": "", "cta": DEFAULT_CTA, "items": [], "ver": 0})
-    ss["active_sel"] = len(ss.roundups) - 1
+    base = {"title": "", "category": category, "intro": "", "cta": DEFAULT_CTA, "items": []}
+    ss.roundups.append({**base, **(data or {}), "rid": ss.rid_counter, "ver": 0})
+    if select:
+        ss["active_sel"] = len(ss.roundups) - 1
 
 
 def cb_new_roundup() -> None:
@@ -95,8 +102,12 @@ def cached_categories(cfg: cs.Config, type_: str):
 def sidebar():
     with st.sidebar:
         st.header("Настройки")
-        app_id = st.text_input("Algolia App ID", value=secret("ALGOLIA_APP_ID"))
-        api_key = st.text_input("Algolia Search key", value=secret("ALGOLIA_API_KEY"), type="password")
+        # Значения из secrets не подставляются в поля: значение поля передаётся в браузер,
+        # и в публичном приложении любой посетитель увидел бы ключ. Поле — только для ручного ввода.
+        s_app, s_key = secret("ALGOLIA_APP_ID"), secret("ALGOLIA_API_KEY")
+        hint = "задан на сервере (secrets)"
+        app_id = st.text_input("Algolia App ID", placeholder=hint if s_app else "") or s_app
+        api_key = st.text_input("Algolia Search key", type="password", placeholder=hint if s_key else "") or s_key
         with st.expander("Где взять актуальный ключ"):
             st.markdown(
                 "1. Откройте creativefabrica.com в Chrome и нажмите **F12** → вкладка **Network**.\n"
@@ -146,7 +157,7 @@ def build_grid_rows(add_to: dict | None) -> None:
             "Название": p["title"],
             "Категории": ", ".join(p["categories"]),
             "Цена": p["price"],
-            "Бесплатно": bool(p["is_free"]),
+            "Бесплатно": p["is_free"],          # None = в данных нет признака (пустая ячейка, а не «нет»)
             "Популярность": p["popularity"],
             "Дата": fmt_date(p["date"]),
             "Рейтинг": p["rating"],
@@ -158,6 +169,23 @@ def build_grid_rows(add_to: dict | None) -> None:
         if df[col].isna().all():
             df = df.drop(columns=[col])
     ss.grid_rows = df
+
+
+def apply_selection(products: list, flags) -> None:
+    """Синхронизирует ss.picked с колонкой «Выбрано», которую вернул st.data_editor.
+
+    Возвращённая таблица = базовая таблица + правки пользователя. Брать нужно именно её:
+    при снятии галочки браузер не пишет False в edited_rows, а удаляет правку целиком,
+    поэтому по одному edited_rows снятие не видно. Базовая таблица всегда совпадает
+    с ss.picked: при любом массовом изменении выбора (поиск, «Выбрать все», «Снять все»,
+    «Добавить в подборку») она пересобирается под новым ключом виджета.
+    """
+    ss = st.session_state
+    for p, flag in zip(products, flags):
+        if bool(flag):
+            ss.picked[p["id"]] = p
+        else:
+            ss.picked.pop(p["id"], None)
 
 
 def active_roundup():
@@ -223,8 +251,11 @@ def tab_search(cfg: cs.Config, fields: tuple) -> None:
             st.error(str(e))
             return
         except Exception as e:
-            st.error(f"Непредвиденная ошибка: {type(e).__name__}: {e}")
-            st.code(traceback.format_exc())   # покажет ПОЛНЫЙ traceback как текст
+            # Полный traceback — только в журнал сервера (локально: окно терминала;
+            # Streamlit Cloud: Manage app → Logs). Посетителю публичного приложения он не показывается.
+            log.exception("Непредвиденная ошибка поиска")
+            st.error(f"Непредвиденная ошибка: {type(e).__name__}. Подробности записаны в журнал приложения "
+                     "(при локальном запуске — в окне терминала, на Streamlit Cloud — Manage app → Logs).")
             return
         ss.result, ss.last_type = res, type_
         ss.search_id += 1
@@ -271,23 +302,7 @@ def tab_search(cfg: cs.Config, fields: tuple) -> None:
     edited = st.data_editor(df, key=f"grid_{ss.search_id}_{ss.grid_ver}", hide_index=True,
                             column_config=cfgcols, disabled=[x for x in df.columns if x != "Выбрано"],
                             row_height=64, height=min(64 * len(df) + 45, 760))
-    # Единственный источник истины по выбору — ss.picked. Из возвращённого data_editor
-    # DataFrame принимаются только реальные изменения галочки (edit-элементы): базовая
-    # таблица перестраивается при смене подборки, и её «редактированная» копия могла бы
-    # вернуть галочки уже снятых товаров (задвоение при добавлении в подборку).
-    sel_col = next((c for c in df.columns if str(c).startswith("Выбрано")), None)
-    if sel_col is not None:
-        try:
-            edits = edited._editor_state.get("edited_rows", {}) or {}
-        except Exception:
-            edits = {}
-        for i, ch in edits.items():
-            if sel_col in ch and int(i) < len(res.products):
-                p = res.products[int(i)]
-                if bool(ch[sel_col]):
-                    ss.picked[p["id"]] = p
-                else:
-                    ss.picked.pop(p["id"], None)
+    apply_selection(res.products, edited["Выбрано"])
 
     rt = active_roundup()
     n_here = sum(1 for p in res.products if p["id"] in ss.picked)
@@ -313,7 +328,62 @@ def tab_search(cfg: cs.Config, fields: tuple) -> None:
 # ----------------------------------------------------------------------------
 # Вкладка «Подборки»
 # ----------------------------------------------------------------------------
+def project_io() -> None:
+    """Сохранение подборок в файл и загрузка из файла проекта (.json) или CSV для блога."""
+    ss = st.session_state
+    flash = ss.pop("flash", None)
+    if flash:
+        st.success(flash)
+    # Переключатель вместо st.expander: состояние хранится в session_state и не сбрасывается
+    # при перезапуске после выбора файла (expander в этот момент сворачивался и прятал кнопку).
+    label = "💾 Сохранить или загрузить подборки"
+    if ss.roundups and not st.toggle(label, key="show_io"):
+        return
+    with st.container(border=True):
+        if not ss.roundups:
+            st.markdown(f"**{label}**")
+        st.caption("Подборки хранятся только в этой вкладке браузера: обновление страницы или перезапуск "
+                   "приложения их сотрёт. Сохраняйте файл проекта на компьютер и загружайте его, "
+                   "чтобы продолжить работу.")
+        if ss.roundups:
+            st.download_button("⬇️ Скачать файл проекта (.json)", cp.dump(ss.roundups),
+                               f"cf_roundups_project_{dt.date.today():%Y%m%d}.json", "application/json")
+        up = st.file_uploader("Загрузить файл проекта (.json) или CSV для блога", type=["json", "csv"],
+                              key=f"upload_{ss.upload_ver}")
+        if up is not None and st.button("📥 Добавить подборки из файла"):
+            data = up.getvalue()
+            try:
+                loaded = cp.load(data) if up.name.lower().endswith(".json") else cp.from_csv(data)
+            except ValueError as e:
+                st.error(f"Файл не загружен: {e}")
+                return
+            if not loaded:
+                st.warning("В файле нет подборок.")
+                return
+            for r in loaded:
+                new_roundup(data=r, select=False)
+            # список подборок на этой вкладке уже отрисован: выбрать загруженную — при следующем запуске
+            ss.select_after_load = len(ss.roundups) - 1
+            ss.upload_ver += 1
+            n_items = sum(len(r["items"]) for r in loaded)
+            ss.flash = f"Загружено подборок: {len(loaded)}, товаров: {n_items}. Они добавлены к текущим."
+            st.rerun()
+
+
 def tab_roundups() -> None:
+    ss = st.session_state
+    if ss.get("select_after_load") is not None:
+        ss["active_sel"] = ss.select_after_load
+        ss.select_after_load = None
+    # Блок «Сохранить / загрузить» стоит вверху вкладки, но заполняется в конце: к этому моменту
+    # введённые название, категория и вступление уже записаны в подборку и попадут в файл.
+    io_box = st.container()
+    roundup_editor()
+    with io_box:
+        project_io()
+
+
+def roundup_editor() -> None:
     ss = st.session_state
     if not ss.roundups:
         st.info("Подборок пока нет.")
@@ -401,8 +471,11 @@ def tab_export(spec) -> None:
         st.warning(w)
     o1, o2 = st.columns(2)
     delim = o1.selectbox("Разделитель", [",", ";"], format_func=lambda d: "запятая (как в шаблоне)" if d == "," else "точка с запятой")
-    bom = o2.checkbox("UTF-8 с BOM (только если откроете в Excel)")
-    data = ex.to_csv_bytes(roundups, delimiter=delim, bom=bom)
+    bom = o2.checkbox("Для Excel: UTF-8 с BOM и защита от формул",
+                      help="Только если файл будете открывать в Excel. Значения, начинающиеся с =, +, - "
+                           "или @, получат апостроф в начале, чтобы Excel не выполнил их как формулу. "
+                           "Для импорта в блог не включайте: апостроф попадёт в текст.")
+    data = ex.to_csv_bytes(roundups, delimiter=delim, bom=bom, excel_safe=bom)
     rows = ex.rows(roundups)
     if rows:
         st.dataframe(pd.DataFrame(rows, columns=ex.COLUMNS), hide_index=True)

@@ -189,8 +189,10 @@ def build_filters(type_: str, categories=(), free: str = "any") -> str:
 
 
 def build_numeric(date_from: Optional[int], date_to: Optional[int]) -> List[str]:
-    # Числовые условия добавляются в filters (алгоритмический синтаксис): индекс
-    # Creative Fabrica не использует параметр numericFilters — отдельно он молча игнорируется.
+    # Числовые условия добавляются в filters — тот же синтаксис, что и у остальных условий.
+    # Живая проверка 16.12.2026: индекс CF принимает и numericFilters (popularity>=N дал одинаковый
+    # результат обоими способами), но для date проверен только вариант через filters.
+    # Единица date — секунды Unix (проверено там же).
     out = []
     if date_from:
         out.append(f"date>={int(date_from)}")
@@ -319,8 +321,9 @@ def search(cfg: Config, sp: SearchParams, fields: Optional[Dict[str, str]] = Non
     state = {q: {"page": 0, "done": False, "exhausted": False} for q in queries}
     res = SearchResult()
     seen = set()
-    pool: List[dict] = []
-    while len(pool) < want:
+    buckets: Dict[str, List[dict]] = {q: [] for q in queries}   # товары каждого запроса по рангу
+    total = 0
+    while total < want:
         active = [q for q in queries if not state[q]["done"]]
         if not active:
             break
@@ -329,6 +332,9 @@ def search(cfg: Config, sp: SearchParams, fields: Optional[Dict[str, str]] = Non
                 for q in active]
         results = post(cfg, reqs)
         res.requests_made += 1
+        if len(results) != len(active):
+            raise CFError(f"Algolia вернул {len(results)} ответ(ов) на {len(active)} запрос(ов). "
+                          "Повторите поиск позже.")
         for q, r in zip(active, results):
             hits = r.get("hits") or []
             res.nb_hits[q] = int(r.get("nbHits") or 0)
@@ -347,10 +353,14 @@ def search(cfg: Config, sp: SearchParams, fields: Optional[Dict[str, str]] = Non
                 if not _passes(p, sp):
                     res.filtered_out += 1
                     continue
-                pool.append(p)
-        if len(pool) < want and not all(s["done"] for s in state.values()):
+                buckets[q].append(p)
+                total += 1
+        if total < want and not all(s["done"] for s in state.values()):
             time.sleep(PAGE_DELAY)
 
+    # Несколько запросов: результаты чередуются по рангу (1-й товар каждого запроса,
+    # затем 2-й и т. д.), иначе при небольшой цели в выдачу попадал бы только первый запрос.
+    pool = _interleave([buckets[q] for q in queries])
     if pool_mode:
         _sort(pool, sp.sort)
     res.products = pool[:target]
@@ -361,8 +371,21 @@ def search(cfg: Config, sp: SearchParams, fields: Optional[Dict[str, str]] = Non
             f"Порядок «{SORTS.get(sp.sort, sp.sort)}» построен по {len(pool)} найденным товарам, "
             "а не по всему каталогу (приближение).")
     if len(res.products) < target:
-        res.notes.append(f"Найдено {len(res.products)} из {target}: по этим условиям товаров больше нет.")
+        if complete:
+            res.notes.append(f"Найдено {len(res.products)} из {target}: по этим условиям товаров больше нет.")
+        else:
+            res.notes.append(
+                f"Найдено {len(res.products)} из {target}: поиск остановлен на лимите "
+                f"{MAX_PAGES} страниц на запрос (часть найденного отсеяли дубли или дополнительные "
+                "фильтры). В каталоге могут быть ещё подходящие товары: уточните запрос или ослабьте фильтры.")
     return res
+
+
+def _interleave(lists: List[List[dict]]) -> List[dict]:
+    out: List[dict] = []
+    for i in range(max((len(x) for x in lists), default=0)):
+        out.extend(x[i] for x in lists if i < len(x))
+    return out
 
 
 def list_categories(cfg: Config, type_: str) -> List[Tuple[str, int]]:
@@ -420,8 +443,29 @@ def diagnose(cfg: Config, type_: str) -> Tuple[List[dict], Optional[dict]]:
             if hits else ("warn", "Страница 2 пустая: постраничная загрузка может быть ограничена.")
 
     def pop_filter():
-        r = post(cfg, [{**base, "query": "", "hitsPerPage": 1, "numericFilters": ["popularity>=1"]}])
-        return "ok", f"Фильтр по popularity работает на сервере (nbHits={r[0].get('nbHits')})."
+        # Порог берётся из примера товара, чтобы фильтр гарантированно отсекал часть каталога.
+        pop = _num((sample or {}).get("popularity"))
+        if not pop:
+            return "warn", "Не удалось проверить: у примера товара нет числового поля popularity."
+        threshold = int(pop) + 1
+        plain, filtered = post(cfg, [
+            {**base, "query": "", "hitsPerPage": 0},
+            {**base, "query": "", "hitsPerPage": 0, "filters": f"{base['filters']} AND popularity>={threshold}"}])
+        total, kept = int(plain.get("nbHits") or 0), int(filtered.get("nbHits") or 0)
+        if kept < total:
+            return "ok", f"Фильтр по popularity работает на сервере: {kept} из {total} товаров с popularity ≥ {threshold}."
+        return "warn", (f"Фильтр popularity ≥ {threshold} не изменил число товаров ({total}): "
+                        "похоже, сервер его не применяет.")
+
+    def date_unit():
+        d = _num((sample or {}).get("date"))
+        if not d:
+            return "warn", "У примера товара нет числового поля date: фильтр по дате работать не будет."
+        if 1e9 <= d < 1e10:
+            when = time.strftime("%Y-%m-%d", time.gmtime(d))
+            return "ok", f"Поле date в секундах Unix (пример: {int(d)} = {when}), фильтр по дате корректен."
+        return "warn", (f"Поле date = {d}: это не секунды Unix (возможно, миллисекунды). "
+                        "Фильтр по дате будет работать неверно, сообщите разработчику.")
 
     def cats():
         c = list_categories(cfg, type_)
@@ -440,6 +484,7 @@ def diagnose(cfg: Config, type_: str) -> Tuple[List[dict], Optional[dict]]:
     if checks[0]["статус"] == "fail":
         return checks, sample
     run("Постраничная загрузка", paging)
+    run("Единица поля date", date_unit)
     run("Серверный фильтр по popularity", pop_filter)
     run("Список категорий (facets)", cats)
     run("Индекс сортировки по популярности", replica)

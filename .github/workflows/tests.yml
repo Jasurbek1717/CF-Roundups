@@ -1,0 +1,27 @@
+# Автозапуск тестов: при каждом push и pull request.
+# Если тест падает, у коммита на GitHub появится красный крестик — такие изменения не стоит вливать в main.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Установка зависимостей
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest
+      - name: Тесты
+        run: python -m pytest -q
